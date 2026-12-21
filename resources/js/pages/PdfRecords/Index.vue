@@ -14,8 +14,10 @@ const breadcrumbs = [
 
 
 const props = defineProps({
-    records: { type: Array, default: () => [] },
+    // Laravel paginator: { data, links, current_page, last_page, from, to, total, per_page }
+    records: { type: Object, default: () => ({ data: [], links: [], total: 0 }) },
     record: { type: Object, default: null },
+    filters: { type: Object, default: () => ({ search: '' }) },
 })
 
 const blankRows = () => [0, 1, 2].map(() => ({ diagnosis: '', icd10: '', procedure: '', rvs: '', date: '' }))
@@ -147,6 +149,49 @@ const form = useForm({
     form_data: withDefaults(props.record?.form_data),
 })
 
+// ---- Records table: search + pagination (done on the server) ---------------
+const search = ref(props.filters?.search ?? '')
+
+/** Current page + search, so opening / closing / saving a record returns to the same list. */
+function listQuery(extra = {}) {
+    const q = {}
+    const page = extra.page ?? props.records?.current_page ?? 1
+    if (page > 1) q.page = page
+    const s = String(extra.search ?? search.value ?? '').trim()
+    if (s) q.search = s
+    return q
+}
+
+function queryString() {
+    const qs = new URLSearchParams(listQuery()).toString()
+    return qs ? `?${qs}` : ''
+}
+
+let searchTimer = null
+watch(search, (value) => {
+    clearTimeout(searchTimer)
+    searchTimer = setTimeout(() => {
+        // a new search always starts again at page 1
+        router.get(BASE, listQuery({ search: value, page: 1 }), {
+            preserveState: true,
+            preserveScroll: true,
+            replace: true,
+        })
+    }, 350)
+})
+
+const pageLinks = computed(() =>
+    (props.records?.links ?? []).map((l) => ({
+        ...l,
+        text: l.label.includes('Previous') ? '‹ Prev' : l.label.includes('Next') ? 'Next ›' : l.label,
+    }))
+)
+
+function goTo(url) {
+    if (!url) return
+    router.get(url, {}, { preserveState: true, preserveScroll: true })
+}
+
 // ---- Modal -------------------------------------------------------------
 // Open automatically when a record is loaded (edit / after save); closed when none.
 const showModal = ref(!!props.record)
@@ -165,7 +210,7 @@ watch(showModal, (open) => {
 function openNew() {
     if (props.record) {
         // leave the edit URL first; the modal is reopened blank when the page has loaded
-        router.get('/pdf-records', {}, {
+        router.get(BASE, listQuery(), {
             preserveScroll: true,
             onSuccess: () => { showModal.value = true },
         })
@@ -178,13 +223,13 @@ function openNew() {
 }
 
 function openRecord(id) {
-    router.get(`/pdf-records/${id}/edit`, {}, { preserveScroll: true })
+    router.get(`${BASE}/${id}/edit`, listQuery(), { preserveScroll: true })
 }
 
 function closeModal() {
     showModal.value = false
     if (props.record) {
-        router.get('/pdf-records', {}, { preserveScroll: true })
+        router.get(BASE, listQuery(), { preserveScroll: true })
     }
 }
 
@@ -195,17 +240,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
     window.removeEventListener('keydown', onKey)
+    clearTimeout(searchTimer)
     document.body.style.overflow = ''
-})
-
-// ---- Records table -------------------------------------------------------
-const search = ref('')
-const filteredRecords = computed(() => {
-    const q = search.value.trim().toLowerCase()
-    if (!q) return props.records
-    return props.records.filter((r) =>
-        `${r.record_no ?? ''} ${r.patient_name ?? ''}`.toLowerCase().includes(q)
-    )
 })
 
 const formatDate = (value) => {
@@ -225,15 +261,16 @@ const stamp = ref(Date.now())
 
 const previewUrl = computed(() =>
     props.record?.id
-        ? `/pdf-records/${props.record.id}/preview?v=${encodeURIComponent(props.record.updated_at ?? '')}-${stamp.value}`
+        ? `${BASE}/${props.record.id}/preview?v=${encodeURIComponent(props.record.updated_at ?? '')}-${stamp.value}`
         : null
 )
 
 function save() {
     if (props.record?.id) {
-        form.put(`/pdf-records/${props.record.id}`, { onSuccess: () => { stamp.value = Date.now() } })
+        // keep page + search in the URL so the list stays where it was after saving
+        form.put(`${BASE}/${props.record.id}${queryString()}`, { onSuccess: () => { stamp.value = Date.now() } })
     } else {
-        form.post('/pdf-records')
+        form.post(BASE)
     }
 }
 </script>
@@ -257,7 +294,7 @@ function save() {
         <!-- RECORDS TABLE -->
         <section class="rounded-xl border">
             <div class="flex flex-wrap items-center justify-between gap-3 border-b p-4">
-                <h2 class="font-semibold">Saved records <span class="text-sm font-normal text-gray-500">({{ filteredRecords.length }})</span></h2>
+                <h2 class="font-semibold">Saved records <span class="text-sm font-normal text-gray-500">({{ records.total ?? 0 }})</span></h2>
                 <input v-model="search" type="search" placeholder="Search record no. or patient…" class="w-full rounded border p-2 text-sm sm:w-72" />
             </div>
 
@@ -273,9 +310,9 @@ function save() {
                         </tr>
                     </thead>
                     <tbody>
-                        <tr v-for="(item, index) in filteredRecords" :key="item.id"
+                        <tr v-for="(item, index) in records.data" :key="item.id"
                             class="border-t hover:bg-gray-50" :class="{ 'bg-blue-50': record?.id === item.id }">
-                            <td class="px-4 py-3 text-gray-500">{{ index + 1 }}</td>
+                            <td class="px-4 py-3 text-gray-500">{{ (records.from ?? 1) + index }}</td>
                             <td class="px-4 py-3 font-medium">{{ item.record_no || `Record #${item.id}` }}</td>
                             <td class="px-4 py-3">{{ item.patient_name || 'Unnamed patient' }}</td>
                             <td class="px-4 py-3 text-gray-500">{{ formatDate(item.created_at) }}</td>
@@ -290,13 +327,37 @@ function save() {
                                 </div>
                             </td>
                         </tr>
-                        <tr v-if="!filteredRecords.length">
+                        <tr v-if="!records.data?.length">
                             <td colspan="5" class="px-4 py-8 text-center text-gray-500">
-                                {{ records.length ? 'No records match your search.' : 'No records yet. Click "New record" to create one.' }}
+                                {{ search.trim() ? 'No records match your search.' : 'No records yet. Click "New record" to create one.' }}
                             </td>
                         </tr>
                     </tbody>
                 </table>
+            </div>
+
+            <!-- PAGINATION -->
+            <div v-if="records.total" class="flex flex-wrap items-center justify-between gap-3 border-t p-4 text-sm">
+                <p class="text-gray-500">
+                    Showing <span class="font-medium text-gray-800">{{ records.from }}</span>
+                    to <span class="font-medium text-gray-800">{{ records.to }}</span>
+                    of <span class="font-medium text-gray-800">{{ records.total }}</span> records
+                </p>
+
+                <nav v-if="records.last_page > 1" class="flex flex-wrap items-center gap-1" aria-label="Pagination">
+                    <template v-for="(link, i) in pageLinks" :key="i">
+                        <span v-if="!link.url" class="rounded border px-3 py-1 text-gray-400"
+                              :class="{ 'border-transparent': link.text === '...' }">
+                            {{ link.text }}
+                        </span>
+                        <button v-else type="button" @click="goTo(link.url)"
+                                class="rounded border px-3 py-1"
+                                :class="link.active ? 'border-blue-700 bg-blue-700 font-semibold text-white' : 'hover:bg-gray-100'"
+                                :aria-current="link.active ? 'page' : null">
+                            {{ link.text }}
+                        </button>
+                    </template>
+                </nav>
             </div>
         </section>
 

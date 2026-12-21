@@ -164,25 +164,58 @@ class PdfRecordController extends Controller
     /** Live nudges for page 3 (px). Override in the URL: ?acc_dy=-2&date_dy=-3&name_dy=-4 */
     private array $nudge = ['acc' => self::CF2B_ACCRED_DY, 'date' => self::CF2B_DATE_DY, 'name' => self::CF2B_NAME_DY];
 
-    private function listing()
+    /** Records per page in the saved-records table. */
+    private const PER_PAGE = 10;
+
+    /** Paginated, searchable list for the records table (search: record no. or patient name). */
+    private function listing(Request $request)
     {
-        return PdfRecord::query()->latest()->limit(100)
-            ->get(['id', 'record_no', 'patient_name', 'created_at']);
+        $search = trim((string) $request->query('search', ''));
+
+        return PdfRecord::query()
+            ->when($search !== '', function ($q) use ($search) {
+                $like = '%' . addcslashes($search, '%_\\') . '%';
+                $q->where(function ($w) use ($like) {
+                    $w->where('record_no', 'like', $like)
+                        ->orWhere('patient_name', 'like', $like);
+                });
+            })
+            ->latest()
+            ->latest('id')
+            ->paginate(self::PER_PAGE, ['id', 'record_no', 'patient_name', 'created_at'])
+            ->withPath(url('/pdf-records'))      // page links always point to the list, also from the edit page
+            ->withQueryString();                 // keep ?search= on every page link
     }
 
-    public function index()
+    /** Current page + search from the URL, to come back to the same list after saving. */
+    private function listQuery(Request $request): array
     {
-        return Inertia::render('PdfRecords/Index', [
-            'records' => $this->listing(),
-            'record' => null,
+        return array_filter([
+            'page' => (int) $request->query('page', 1) > 1 ? (int) $request->query('page') : null,
+            'search' => trim((string) $request->query('search', '')) ?: null,
         ]);
     }
 
-    public function edit(PdfRecord $record)
+    private function filters(Request $request): array
+    {
+        return ['search' => trim((string) $request->query('search', ''))];
+    }
+
+    public function index(Request $request)
     {
         return Inertia::render('PdfRecords/Index', [
-            'records' => $this->listing(),
+            'records' => $this->listing($request),
+            'record' => null,
+            'filters' => $this->filters($request),
+        ]);
+    }
+
+    public function edit(Request $request, PdfRecord $record)
+    {
+        return Inertia::render('PdfRecords/Index', [
+            'records' => $this->listing($request),
             'record' => $record,
+            'filters' => $this->filters($request),
         ]);
     }
 
@@ -220,7 +253,8 @@ class PdfRecordController extends Controller
     {
         $record->update($this->validated($request));
 
-        return redirect()->route('pdf-records.edit', $record);
+        // stay on the same page / search of the records table
+        return redirect()->route('pdf-records.edit', array_merge([$record], $this->listQuery($request)));
     }
 
     /** Apply fixed defaults and the "patient is the member" rule. */
